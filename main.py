@@ -8,6 +8,9 @@ import socket
 import sys
 import struct
 import re
+import ipaddress
+from typing import Optional
+
 
 class FilterParser:
     def __init__(self, expr: str):
@@ -22,11 +25,160 @@ class FilterParser:
             raise ValueError(f"Неожиданный токен '{self.tokens[self.pos].val}'")
         return tree
 
+    def parse_or(self):
+        left = self.parse_and()
+        while self.peek() and self.peek().kind == 'OR':
+            self.get()
+            right = self.parse_and()
+            l_fn, r_fn = left, right
+            left = lambda pkt, l=l_fn, r=r_fn: l(pkt) or r(pkt)
+        return left
+
+    def parse_and(self):
+        left = self.parse_not()
+        while self.peek() and self.peek().kind not in ('OR', 'RPAREN'):
+            if self.peek().kind == 'AND':
+                self.get()
+            right = self.parse_not()
+            l_fn, r_fn = left, right
+            left = lambda pkt, l=l_fn, r=r_fn: l(pkt) and r(pkt)
+        return left
+
+    def parse_not(self):
+        if self.peek() and self.peek().kind == 'NOT':
+            self.get()
+            child = self.parse_not()
+            return lambda pkt, c=child: not c(pkt)
+        return self.parse_primary()
+
+    def peek(self):
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def get(self):
+        tok = self.peek()
+        if not tok:
+            raise ValueError("Неожиданный конец выражения фильтра")
+        self.pos += 1
+        return tok
+
+    def parse_primary(self):
+        tok = self.peek()
+        if not tok:
+            raise ValueError("Ожидалось условие фильтрации")
+
+        if tok.kind == 'LPAREN':
+            self.get()
+            node = self.parse_or()
+            closing = self.peek()
+            if not closing or closing.kind != 'RPAREN':
+                raise ValueError("Пропущена закрывающая скобка ')'")
+            self.get()
+            return node
+
+        return self.parse_primitive()
+
+    def parse_primitive(self):
+        tok = self.get()
+        if tok.kind == 'PROTO':
+            p = tok.val
+            if p == 'tcp':  return lambda pkt: pkt.proto == 'TCP'
+            if p == 'udp':  return lambda pkt: pkt.proto == 'UDP'
+            if p == 'ip':   return lambda pkt: pkt.ip_version == 4
+            if p == 'ip6':  return lambda pkt: pkt.ip_version == 6
+
+        direction = 'both'
+        if tok.kind == 'DIR':
+            direction = tok.val
+            tok = self.get()
+
+        if tok.kind == 'TYPE':
+            ptype = tok.val
+            val_tok = self.get()
+            if ptype == 'host':
+                return make_host_predicate(direction, val_tok.val)
+            elif ptype == 'net':
+                return make_net_predicate(direction, val_tok.val)
+            elif ptype == 'port':
+                return make_port_predicate(direction, val_tok.val)
+
+        raise ValueError(f"Синтаксическая ошибка около '{tok.val}'")
+
 
 class Token:
     def __init__(self, kind: str, val: str):
         self.kind = kind
         self.val = val
+
+
+class Packet: #хр исх данные и разобр поля сет ур
+    def __init__(self, raw: bytes, ts: float, iface: str):
+        self.raw = raw
+        self.ts = ts
+        self.iface = iface
+        self.length = len(raw)
+
+        #Ethernet
+        self.src_mac: Optional[str] = None
+        self.dst_mac: Optional[str] = None
+        self.eth_type: Optional[int] = None
+
+        #Network (L3)
+        self.ip_version: Optional[int] = None  # 4 или 6
+        self.src_ip: Optional[str] = None
+        self.dst_ip: Optional[str] = None
+
+        #IPv4
+        self.ipv4_ttl: Optional[int] = None
+        self.ipv4_proto: Optional[int] = None
+        self.ipv4_len: Optional[int] = None
+        self.ipv4_id: Optional[int] = None
+        self.ipv4_flags: Optional[str] = None
+        self.ipv4_frag: Optional[int] = None
+        self.ipv4_cksum: Optional[int] = None
+
+        #IPv6
+        self.ipv6_hop_limit: Optional[int] = None
+        self.ipv6_nh: Optional[int] = None
+        self.ipv6_payload_len: Optional[int] = None
+        self.ipv6_flow: Optional[int] = None
+
+        #Transport (L4)
+        self.proto: Optional[str] = None  # 'TCP' или 'UDP'
+        self.src_port: Optional[int] = None
+        self.dst_port: Optional[int] = None
+
+        #TCP
+        self.tcp_seq: Optional[int] = None
+        self.tcp_ack: Optional[int] = None
+        self.tcp_flags_val: Optional[int] = None
+        self.tcp_flags_str: Optional[str] = None
+        self.tcp_win: Optional[int] = None
+        self.tcp_cksum: Optional[int] = None
+
+        #UDP
+        self.udp_len: Optional[int] = None
+        self.udp_cksum: Optional[int] = None
+
+
+class PcapWriter: #пишет пакеты в формате pcap
+    def __init__(self, filename: str):
+        self.file = open(filename, "wb")
+        hdr = struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+        self.file.write(hdr)
+        self.file.flush()
+
+    def write_packet(self, raw: bytes, ts: float):
+        sec = int(ts)
+        usec = int((ts - sec) * 1_000_000)
+        length = len(raw)
+        pkt_hdr = struct.pack("<IIII", sec, usec, length, length)
+        self.file.write(pkt_hdr + raw)
+        self.file.flush()
+
+    def close(self):
+        if self.file and not self.file.closed:
+            self.file.flush()
+            self.file.close()
 
 
 def tokenize(expr):
@@ -54,7 +206,68 @@ def tokenize(expr):
             tokens.append(Token('LITERAL', t))
     return tokens
 
-class PcapWriter:
+
+def make_host_predicate(direction, host_str):
+    try:
+        target_ip = ipaddress.ip_address(host_str)
+    except ValueError:
+        target_ip = None
+
+    def check(ip_str: Optional[str]) -> bool:
+        if not ip_str:
+            return False
+        if target_ip is not None:
+            try:
+                return ipaddress.ip_address(ip_str) == target_ip
+            except ValueError:
+                return False
+        return ip_str == host_str
+
+    if direction == 'src':
+        return lambda pkt: check(pkt.src_ip)
+    elif direction == 'dst':
+        return lambda pkt: check(pkt.dst_ip)
+    return lambda pkt: check(pkt.src_ip) or check(pkt.dst_ip)
+
+
+def make_net_predicate(direction, net_str):
+    try:
+        target_net = ipaddress.ip_network(net_str, strict=False)
+    except ValueError as e:
+        raise ValueError(f"Некорректная подсеть CIDR '{net_str}': {e}")
+
+    def check(ip_str: Optional[str]) -> bool:
+        if not ip_str:
+            return False
+        try:
+            return ipaddress.ip_address(ip_str) in target_net
+        except ValueError:
+            return False
+
+    if direction == 'src':
+        return lambda pkt: check(pkt.src_ip)
+    elif direction == 'dst':
+        return lambda pkt: check(pkt.dst_ip)
+    return lambda pkt: check(pkt.src_ip) or check(pkt.dst_ip)
+
+
+def make_port_predicate(direction, port_str):
+    try:
+        port = int(port_str)
+    except ValueError:
+        raise ValueError(f"Некорректный номер порта: '{port_str}'")
+
+    def check(pkt: Packet) -> bool:
+        if pkt.proto not in ('TCP', 'UDP'):
+            return False
+        if direction == 'src':
+            return pkt.src_port == port
+        elif direction == 'dst':
+            return pkt.dst_port == port
+        return pkt.src_port == port or pkt.dst_port == port
+
+    return check
+
 
 def parse_packet(raw, ts, iface):
     pkt = Packet(raw, ts, iface)
@@ -182,12 +395,103 @@ def format_tcp_flags(flags):
 
 
 def format_hex_dump(data):
+    lines = []
+    for i in range(0, len(data), 16):
+        chunk = data[i:i + 16]
+        hex_bytes = " ".join(f"{b:02x}" for b in chunk)
+        ascii_repr = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
+        lines.append(f"{i:04x}  {hex_bytes:<47}  {ascii_repr}")
+    return "\n".join(lines)
+
 
 def matches_simple_filter(pkt, proto, host, port):
+    if proto:
+        if pkt.proto != proto.upper():
+            return False
+    if host:
+        try:
+            target_ip = ipaddress.ip_address(host)
+            src_m = (ipaddress.ip_address(pkt.src_ip) == target_ip) if pkt.src_ip else False
+            dst_m = (ipaddress.ip_address(pkt.dst_ip) == target_ip) if pkt.dst_ip else False
+            if not (src_m or dst_m):
+                return False
+        except ValueError:
+            if host != pkt.src_ip and host != pkt.dst_ip:
+                return False
+    if port is not None:
+        if pkt.proto not in ('TCP', 'UDP'):
+            return False
+        if pkt.src_port != port and pkt.dst_port != port:
+            return False
+    return True
+
 
 def format_summary_line(pkt):
+    dt = datetime.datetime.fromtimestamp(pkt.ts)
+    time_str = dt.strftime("%H:%M:%S.%f")
+
+    if pkt.proto in ('TCP', 'UDP'):
+        proto_str = pkt.proto
+    elif pkt.ip_version == 4:
+        proto_str = f"IPv4(proto={pkt.ipv4_proto})"
+    elif pkt.ip_version == 6:
+        proto_str = f"IPv6(nh={pkt.ipv6_nh})"
+    elif pkt.eth_type is not None:
+        proto_str = f"ETH(type=0x{pkt.eth_type:04x})"
+    else:
+        proto_str = "UNKNOWN"
+
+    if pkt.proto in ('TCP', 'UDP'):
+        if pkt.ip_version == 6:
+            src_str = f"[{pkt.src_ip}]:{pkt.src_port}"
+            dst_str = f"[{pkt.dst_ip}]:{pkt.dst_port}"
+        else:
+            src_str = f"{pkt.src_ip}:{pkt.src_port}"
+            dst_str = f"{pkt.dst_ip}:{pkt.dst_port}"
+    elif pkt.src_ip and pkt.dst_ip:
+        src_str = pkt.src_ip
+        dst_str = pkt.dst_ip
+    elif pkt.src_mac and pkt.dst_mac:
+        src_str = pkt.src_mac
+        dst_str = pkt.dst_mac
+    else:
+        src_str = "?"
+        dst_str = "?"
+
+    line = f"{time_str} {pkt.iface} {proto_str} {src_str} > {dst_str} {pkt.length}"
+    if pkt.proto == 'TCP' and pkt.tcp_flags_str:
+        line += f" {pkt.tcp_flags_str}"
+    return line
+
 
 def format_verbose_lines(pkt):
+    lines = []
+    if pkt.src_mac and pkt.dst_mac:
+        lines.append(f"    Ethernet: src={pkt.src_mac} dst={pkt.dst_mac} type=0x{pkt.eth_type:04x}")
+
+    if pkt.ip_version == 4:
+        lines.append(
+            f"    IPv4: src={pkt.src_ip} dst={pkt.dst_ip} ttl={pkt.ipv4_ttl} proto={pkt.ipv4_proto} "
+            f"len={pkt.ipv4_len} id=0x{pkt.ipv4_id:04x} flags={pkt.ipv4_flags} "
+            f"frag={pkt.ipv4_frag} cksum=0x{pkt.ipv4_cksum:04x}"
+        )
+    elif pkt.ip_version == 6:
+        lines.append(
+            f"    IPv6: src={pkt.src_ip} dst={pkt.dst_ip} hop_limit={pkt.ipv6_hop_limit} "
+            f"nh={pkt.ipv6_nh} len={pkt.ipv6_payload_len} flow=0x{pkt.ipv6_flow:05x}"
+        )
+
+    if pkt.proto == 'TCP':
+        lines.append(
+            f"    TCP: sport={pkt.src_port} dport={pkt.dst_port} seq={pkt.tcp_seq} ack={pkt.tcp_ack} "
+            f"flags={pkt.tcp_flags_str} win={pkt.tcp_win} cksum=0x{pkt.tcp_cksum:04x}"
+        )
+    elif pkt.proto == 'UDP':
+        lines.append(
+            f"    UDP: sport={pkt.src_port} dport={pkt.dst_port} len={pkt.udp_len} cksum=0x{pkt.udp_cksum:04x}"
+        )
+    return lines
+
 
 def main():
     parser = argparse.ArgumentParser(
