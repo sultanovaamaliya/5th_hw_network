@@ -13,7 +13,7 @@ from typing import Optional
 
 
 class FilterParser:
-    def __init__(self, expr: str):
+    def __init__(self, expr):
         self.tokens = tokenize(expr)
         self.pos = 0
 
@@ -111,7 +111,7 @@ class Token:
 
 
 class Packet: #хр исх данные и разобр поля сет ур
-    def __init__(self, raw: bytes, ts: float, iface: str):
+    def __init__(self, raw, ts, iface):
         self.raw = raw
         self.ts = ts
         self.iface = iface
@@ -143,7 +143,7 @@ class Packet: #хр исх данные и разобр поля сет ур
         self.ipv6_flow: Optional[int] = None
 
         #Transport (L4)
-        self.proto: Optional[str] = None  # 'TCP' или 'UDP'
+        self.proto: Optional[str] = None  #TCP/UDP
         self.src_port: Optional[int] = None
         self.dst_port: Optional[int] = None
 
@@ -160,14 +160,14 @@ class Packet: #хр исх данные и разобр поля сет ур
         self.udp_cksum: Optional[int] = None
 
 
-class PcapWriter: #пишет пакеты в формате pcap
-    def __init__(self, filename: str):
+class PcapWriter: #пишет пакеты в форм pcap
+    def __init__(self, filename):
         self.file = open(filename, "wb")
         hdr = struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
         self.file.write(hdr)
         self.file.flush()
 
-    def write_packet(self, raw: bytes, ts: float):
+    def write_packet(self, raw, ts):
         sec = int(ts)
         usec = int((ts - sec) * 1_000_000)
         length = len(raw)
@@ -213,7 +213,7 @@ def make_host_predicate(direction, host_str):
     except ValueError:
         target_ip = None
 
-    def check(ip_str: Optional[str]) -> bool:
+    def check(ip_str):
         if not ip_str:
             return False
         if target_ip is not None:
@@ -257,7 +257,7 @@ def make_port_predicate(direction, port_str):
     except ValueError:
         raise ValueError(f"Некорректный номер порта: '{port_str}'")
 
-    def check(pkt: Packet) -> bool:
+    def check(pkt):
         if pkt.proto not in ('TCP', 'UDP'):
             return False
         if direction == 'src':
